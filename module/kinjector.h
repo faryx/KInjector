@@ -4,6 +4,18 @@
 
 #include <linux/kernel.h>
 #include <linux/sched.h>
+#include <linux/version.h>
+#include <linux/mm.h>
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+#define mmap_write_lock(mm) down_write(&(mm)->mmap_sem)
+#define mmap_write_unlock(mm) up_write(&(mm)->mmap_sem)
+#define mmap_read_lock(mm) down_read(&(mm)->mmap_sem)
+#define mmap_read_unlock(mm) up_read(&(mm)->mmap_sem)
+#endif
+#ifndef __nocfi
+#define __nocfi
+#endif
+
 #include "kinjector_uapi.h"
 
 /* kinjector_core.c. Resolves non-exported symbols; sleepable context only. */

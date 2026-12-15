@@ -1,0 +1,5 @@
+config KINJECTOR
+	bool "KInjector (akane-injector) kernel support"
+	default y
+	help
+	  Built-in support for /dev/kinjector (akane-injector).

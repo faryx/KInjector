@@ -20,7 +20,8 @@
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/version.h>
-#include <linux/xarray.h>
+#include <linux/idr.h>
+#include <linux/spinlock.h>
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 #include <asm/tlb.h>
@@ -44,7 +45,8 @@ struct am_handle {
 	struct list_head detached;	/* list link while orphaned */
 };
 
-static DEFINE_XARRAY_ALLOC1(am_handles);
+static DEFINE_IDR(am_handles);
+static DEFINE_SPINLOCK(am_handles_lock);
 static LIST_HEAD(am_detached);
 static DEFINE_MUTEX(am_detached_lock);
 
@@ -198,8 +200,12 @@ static unsigned long am_find_unmapped(struct mm_struct *mm, unsigned long len)
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 	{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 		VMA_ITERATOR(vmi, mm, 0);
 		for_each_vma(vmi, vma) {
+#else
+		for (vma = mm->mmap; vma; vma = vma->vm_next) {
+#endif
 #else
 		for (vma = mm->mmap; vma; vma = vma->vm_next) {
 #endif
@@ -319,7 +325,12 @@ static long am_create(pid_t pid, u32 prot, unsigned long size,
 		goto out_mmput;
 	}
 
-	ret = xa_alloc(&am_handles, &h->id, h, xa_limit_31b, GFP_KERNEL);
+	idr_preload(GFP_KERNEL);
+	spin_lock(&am_handles_lock);
+	ret = idr_alloc(&am_handles, h, 1, INT_MAX, GFP_NOWAIT);
+	spin_unlock(&am_handles_lock);
+	idr_preload_end();
+	if (ret > 0) { h->id = (u32)ret; ret = 0; }
 	if (ret < 0)
 		goto out_free_handle;
 
@@ -374,7 +385,9 @@ static long am_create(pid_t pid, u32 prot, unsigned long size,
 
 out_unlock:
 	mmap_write_unlock(mm);
-	xa_erase(&am_handles, h->id);
+	spin_lock(&am_handles_lock);
+	idr_remove(&am_handles, h->id);
+	spin_unlock(&am_handles_lock);
 out_free_handle:
 	am_handle_free(h);
 out_mmput:
@@ -417,7 +430,9 @@ long kinjector_memory_free_handle(unsigned long arg)
 	if (req.handle == 0 || req.handle > U32_MAX)
 		return -EINVAL;
 
-	h = xa_erase(&am_handles, (u32)req.handle);
+	spin_lock(&am_handles_lock);
+	h = idr_remove(&am_handles, (u32)req.handle);
+	spin_unlock(&am_handles_lock);
 	if (!h)
 		return -ENOENT;
 
@@ -439,7 +454,9 @@ long kinjector_memory_detach_handle(unsigned long arg)
 	if (req.handle == 0 || req.handle > U32_MAX)
 		return -EINVAL;
 
-	h = xa_erase(&am_handles, (u32)req.handle);
+	spin_lock(&am_handles_lock);
+	h = idr_remove(&am_handles, (u32)req.handle);
+	spin_unlock(&am_handles_lock);
 	if (!h)
 		return -ENOENT;
 
@@ -623,13 +640,17 @@ struct am_handle *kinjector_memory_find_handle(struct mm_struct *target_mm,
 					   unsigned long addr)
 {
 	struct am_handle *h;
-	unsigned long index;
+	int index;
 
-	xa_for_each(&am_handles, index, h) {
+	spin_lock(&am_handles_lock);
+	idr_for_each_entry(&am_handles, h, index) {
 		if (h->mm == target_mm &&
-		    addr >= h->addr && addr < h->addr + h->size)
+		    addr >= h->addr && addr < h->addr + h->size) {
+			spin_unlock(&am_handles_lock);
 			return h;
+		}
 	}
+	spin_unlock(&am_handles_lock);
 
 	mutex_lock(&am_detached_lock);
 	list_for_each_entry(h, &am_detached, detached) {
@@ -714,13 +735,17 @@ int kinjector_memory_init(void)
 void kinjector_memory_exit(void)
 {
 	struct am_handle *h, *tmp;
-	unsigned long index;
+	int index;
 
-	xa_for_each(&am_handles, index, h) {
-		xa_erase(&am_handles, index);
+	spin_lock(&am_handles_lock);
+	idr_for_each_entry(&am_handles, h, index) {
+		idr_remove(&am_handles, index);
+		spin_unlock(&am_handles_lock);
 		am_handle_destroy(h);
+		spin_lock(&am_handles_lock);
 	}
-	xa_destroy(&am_handles);
+	idr_destroy(&am_handles);
+	spin_unlock(&am_handles_lock);
 
 	mutex_lock(&am_detached_lock);
 	list_for_each_entry_safe(h, tmp, &am_detached, detached) {

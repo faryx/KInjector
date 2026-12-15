@@ -13,11 +13,15 @@
 #include <linux/uidgid.h>
 #include <linux/miscdevice.h>
 #include <linux/kprobes.h>
+#include <linux/kallsyms.h>
 
 #include "kinjector.h"
 
 unsigned long kinjector_kallsyms_lookup(const char *name)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+	return kallsyms_lookup_name(name);
+#else
 	struct kprobe kp = { .symbol_name = name };
 	unsigned long addr;
 
@@ -26,6 +30,7 @@ unsigned long kinjector_kallsyms_lookup(const char *name)
 	addr = (unsigned long)kp.addr;
 	unregister_kprobe(&kp);
 	return addr;
+#endif
 }
 
 unsigned long kinjector_prot_to_vm(unsigned int prot)

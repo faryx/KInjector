@@ -127,6 +127,7 @@ static uint64_t akl_elf_find_symbol_in_section(const uint8_t *elf,
 {
 	const ElfW(Sym) *syms = (const ElfW(Sym) *)(elf + sym_shdr->sh_offset);
 	size_t n = sym_shdr->sh_size / sizeof(ElfW(Sym));
+	size_t namelen = strlen(name);
 	for (size_t i = 0; i < n; i++) {
 		const char *sname = strtab + syms[i].st_name;
 		if (strcmp(sname, name) == 0 ||

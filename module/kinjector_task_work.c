@@ -25,13 +25,13 @@ struct kinjector_tw_work {
 
 typedef int (*task_work_add_fn)(struct task_struct *task,
 				struct callback_head *twork,
-				enum task_work_notify_mode notify);
+				bool notify);
 
 static task_work_add_fn task_work_add_p;
 
 static __nocfi int call_task_work_add(struct task_struct *task,
 				      struct callback_head *twork,
-				      enum task_work_notify_mode notify)
+				      bool notify)
 {
 	return task_work_add_p(task, twork, notify);
 }
@@ -88,8 +88,8 @@ long kinjector_task_work_handle(unsigned long arg)
 	w->arg0		    = (unsigned long)req.arg0;
 	w->saved_state_addr = (unsigned long)req.saved_state_addr;
 
-	/* TWA_SIGNAL wakes a thread blocked in a sleeping syscall. */
-	ret = call_task_work_add(task, &w->head, TWA_SIGNAL);
+	/* true wakes a thread blocked in a sleeping syscall. */
+	ret = call_task_work_add(task, &w->head, true);
 	put_task_struct(task);
 	if (ret) {
 		kfree(w);
