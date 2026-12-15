@@ -1,175 +1,171 @@
-# KInjector (formerly akane-injector)
+# KInjector — Linux 4.19 (Non-GKI Built-in) Backport
 
-A kernel-assisted, tracelessly-resumable shared-library injector for Android.
-Loads any `.so` into a target process without `ptrace`, `dlopen` from inside,
-or visible artifacts in `/proc/<pid>/maps`.
+A kernel-assisted, `ptrace`-free shared-library injector for Android, backported to **non-GKI Linux 4.19** kernels (forked from [`aimardcr/akane-injector`](https://github.com/aimardcr/akane-injector)).
+
+Loads a `.so` into a target process without `ptrace`, in-process `dlopen`, or visible file-backed artifacts in `/proc/<pid>/maps`.
+
+---
+
+## Why This Fork Exists
+
+Upstream `akane-injector` targets **GKI 2.0 (kernel 5.10–6.12)** with prebuilt `.ko` modules loaded via `finit_module()`. Non-GKI **Linux 4.19** kernels:
+
+- Have no frozen KMI and often ship with `CONFIG_MODULES=n`
+- Use older kernel APIs (`mm->mmap_sem`, linked-list `mm->mmap`, `IDR`, `bool` in `task_work_add`, `kallsyms_lookup_name`) instead of `5.10+` / `6.1+` APIs (`mmap_write_lock`, `XArray`, Maple Tree `VMA_ITERATOR`, `enum task_work_notify_mode`)
+
+This `kernel-4.19` branch backports `module/` so it compiles **directly into a 4.19 kernel tree as a built-in driver** (`drivers/kinjector/`) exposing `/dev/kinjector`, while keeping the userspace controller and runtime intact.
+
+---
+
+## Verified Environment
+
+- **Device:** Xiaomi Mi 6X (`wayne`, `arm64-v8a`)
+- **ROM / OS:** Android 13 (API 33)
+- **Kernel:** `4.19.264` (`xiaoleGun/android_kernel_xiaomi_wayne-4.19`, `LTO_NONE`, built with Ubuntu Clang 18.1.3 + `ld.lld`)
+- **Root / Hiding Stack:** BakaSU `v4.2.0-rc3` + SUSFS `v2.4.0` + KInjector built-in
+
+---
 
 ## Components
 
-- **`module/`**: `kinjector.ko`, the kernel module. Exposes `/dev/kinjector` and
-  four ioctl bands: memory (alloc / read / write / protect in a target's mm),
-  maps (per-VMA naming for disguise, plus `HIDE_FROM_MEMORY` to mask perms to
-  `---p` and block non-root `/proc/<pid>/{mem,smaps,pagemap}` +
-  `process_vm_readv/writev` + `mincore`),
-  hide (paths / modules / ports), and task_work (queue a `task_work_add` to
-  redirect a target thread).
-- **`injector/controller/`**: `kinjector`, the host-side CLI. Drives the
-  kernel module to map the runtime + payload into the target, patches the
-  payload's GOT, and hijacks a thread via task_work to enter the bootstrap.
-- **`injector/runtime/`**: `libkinjector-runtime.so`, loaded into the target
-  alongside every payload. Provides `dl_iterate_phdr` / `dladdr` / `dlopen` /
-  `dlsym` / `dlclose` / `dlerror` hooks + a payload registry so libraries that
-  introspect their own loaded image (Frida gadget, unwinders, sanitizers) find
-  themselves.
-- **`injector/bootstrap/`**: `bootstrap.S`, a small position-independent stub
-  that gets `mem_write`'d into the target as an RX page. Spawns a worker
-  thread to run the payload's `.init_array`, then resumes the hijacked thread.
-- **`injector/loader/`**: vendored CSOLoader (in-process ELF loader). Parses
-  segments, resolves symbols, applies relocations.
+- **`module/`**: Built-in kernel driver (`drivers/kinjector/`). Exposes `/dev/kinjector` (`0600 root:root`) and four ioctl bands:
+  - **Memory**: `alloc` / `free` / `detach` / `read` / `write` / `protect` in a target `mm_struct`
+  - **Maps**: Per-VMA naming and `HIDE_FROM_MEMORY` (`---p` nameless masking via `show_map_vma` kretprobe, blocking non-root `/proc/<pid>/{mem,smaps,pagemap}`, `process_vm_readv/writev`, and `mincore`)
+  - **Hide**: `hide_files`, `hide_modules`, `hide_net` (`/proc/net/{tcp,tcp6,udp,udp6}`)
+  - **Task Work**: `task_work_add` thread hijacking to jump to the bootstrap stub on return-to-userspace
+- **`injector/controller/`**: `kinjector` CLI binary. Maps runtime + payload into the target, patches GOT entries, and triggers `task_work`.
+- **`injector/runtime/`**: `libkinjector-runtime.so`. Hooks `dl_iterate_phdr`, `dladdr`, `dlopen`, `dlsym`, `dlclose`, `dlerror`, and optionally registers payloads into bionic's `solist`.
+- **`injector/bootstrap/`**: `bootstrap.S` position-independent stub that spawns a worker thread to run `.init_array` and resumes the hijacked thread.
+- **`injector/loader/`**: Vendored CSOLoader (in-process ELF loader).
 
-## Prerequisites
+---
 
-- **Docker**: used to build the kernel module against an Android 12 / 5.10
-  kernel via `ghcr.io/ylarod/ddk-min`.
-- **Android NDK r26**: typically at `~/Android/Sdk/ndk/26.3.11579264`.
-  Override with `ANDROID_NDK_HOME` if installed elsewhere.
-- **adb**, with a rooted device or emulator connected.
+## Technical Backport Changes (Linux 4.19)
 
-## Device requirements
+| File | Upstream (5.10–6.12) | Backport (4.19) |
+|------|----------------------|-----------------|
+| `module/kinjector.h` | `mmap_write_lock` / `mmap_read_lock` (5.8+), `__nocfi` | Mapped to `down_write(&mm->mmap_sem)` / `down_read(&mm->mmap_sem)` for `< 5.8.0`; `__nocfi` fallback |
+| `module/kinjector_core.c` | `register_kprobe()` lookup for unexported symbols | Direct `kallsyms_lookup_name()` (`<linux/kallsyms.h>`) for `< 5.7.0` |
+| `module/kinjector_memory.c` | `XArray` (`DEFINE_XARRAY_ALLOC1`, `xa_*`) (4.20+) & Maple Tree `VMA_ITERATOR` (6.1+) | Replaced with `DEFINE_IDR` + `DEFINE_SPINLOCK` (`<linux/idr.h>`) and `for (vma = mm->mmap; vma; vma = vma->vm_next)` |
+| `module/kinjector_task_work.c` | `task_work_add(..., enum task_work_notify_mode)` (`TWA_SIGNAL`, 5.11+) | Updated to `bool notify` (`true`) for `< 5.11.0` |
+| `module/Kconfig` & `module/Makefile` | `module/Kbuild` (`obj-m`) for out-of-tree `.ko` | Added `CONFIG_KINJECTOR` (`bool`, default `y`) for built-in compilation |
+| `injector/runtime/linker.c` | Undeclared `namelen` in `akl_elf_find_symbol_in_section` | Added `size_t namelen = strlen(name);` for NDK r29+ compatibility |
 
-The embedded-blob model requires a **GKI 2.0** device: i.e. a kernel with a
-frozen KMI (Kernel Module Interface), which is what lets a single prebuilt
-`kinjector.ko` load across any device on that branch via `finit_module()`.
+---
 
-| Requirement | Supported |
-|-------------|-----------|
-| Android version | **12 and later** (12, 13, 14, 15, 16) |
-| Kernel | **5.10 and later** (5.10, 5.15, 6.1, 6.6, 6.12) |
-| GKI generation | **2.0** (stable, enforced KMI) |
-| ABI | `arm64-v8a` (default), `armeabi-v7a` |
-| Access | rooted device / emulator (the injector loads the module as root) |
+## Kernel Integration (Built-in)
 
-**Not supported, by design:**
+1. **Copy `module/` into your 4.19 kernel tree** (remove `Kbuild` so `Makefile` is used for built-in):
+   ```sh
+   cp -a module /path/to/kernel/drivers/kinjector
+   rm -f /path/to/kernel/drivers/kinjector/Kbuild
+   ```
 
-- **Android 11 / kernel 5.4 (GKI 1.0).** GKI exists here, but its KMI is *not*
-  frozen: retail kernels ship divergent symbol CRCs (`CONFIG_MODVERSIONS`), so
-  a universal prebuilt module is rejected with a symbol-version mismatch. Only
-  per-device, exact-kernel modules work, which the embedded-blob design can't
-  ship. The `ghcr.io/ylarod/ddk-min` toolchain has no 5.4 branch for the same
-  reason.
-- **Android 10 and older / kernels 4.x (pre-GKI).** No generic kernel image at
-  all; every module is per-device.
+2. **Wire into `drivers/Makefile` and `drivers/Kconfig`:**
+   ```sh
+   echo 'obj-$(CONFIG_KINJECTOR) += kinjector/' >> /path/to/kernel/drivers/Makefile
+   # Add before the final endmenu in /path/to/kernel/drivers/Kconfig:
+   # source "drivers/kinjector/Kconfig"
+   ```
 
-The matching is keyed on the kernel's GKI branch (the `androidNN` tag in
-`uname -r`), which is **frozen at device launch** and does not change when the
-OS is updated: a device that shipped `android13-5.15` still reports it after
-upgrading to Android 14.
+3. **Enable required options in your `defconfig`:**
+   ```kconfig
+   CONFIG_KPROBES=y
+   CONFIG_KRETPROBES=y
+   CONFIG_KINJECTOR=y
+   ```
 
-## Quickstart
+4. **Compile your kernel** (if building a 4.19 tree with Clang 18, pass `KCFLAGS='-Wno-strict-prototypes'` if legacy drivers have empty parameter lists).
+
+5. **Verify after boot:**
+   ```sh
+   adb shell "su -c 'ls -la /dev/kinjector && dmesg | grep kinjector'"
+   ```
+   Expected `dmesg` output:
+   ```text
+   kinjector: maps: kretprobe on show_map_vma
+   kinjector: hide_files: open=1 stat=1 statx=1 access=1 readlink=1
+   kinjector: hide_modules: readdir=1 modules=1
+   kinjector: hide_net: tcp4=1 tcp6=1 udp4=1 udp6=1
+   kinjector: hide_memory: remote_vm=1 readv=1 writev=1 smap=1 pagemap=1 mincore=1
+   kinjector: loaded, /dev/kinjector ready
+   ```
+
+---
+
+## Userspace Build (`kinjector` + `libkinjector-runtime.so`)
+
+Because `/dev/kinjector` is built into the kernel, no `.ko` blobs need to be embedded. Generate an empty `module_blobs_table.c` and compile with Android NDK (`r26+` / tested with `r29`):
 
 ```sh
-make                                                  # build everything under out/
-./scripts/deploy.sh                                   # adb push to /data/local/tmp
-./scripts/run.sh -p <pid> -s /data/local/tmp/your.so  # invoke on device
-adb shell su -c "rmmod kinjector"                         # unload (optional)
+OUT=out
+BLOBS="$OUT/injector/blobs"
+mkdir -p "$BLOBS"
+
+cat << 'EOF' > "$BLOBS/module_blobs_table.c"
+#include "module_blobs.h"
+const struct kinjector_ko_blob kinjector_ko_blobs[] = {};
+const unsigned kinjector_ko_blob_count = 0;
+EOF
+
+cat << EOF > "$BLOBS/sources.mk"
+KINJECTOR_BLOB_SRCS := $BLOBS/module_blobs_table.c
+EOF
+
+"$ANDROID_NDK_HOME/ndk-build" \
+  NDK_PROJECT_PATH=null \
+  APP_BUILD_SCRIPT=injector/Android.mk \
+  NDK_APPLICATION_MK=injector/Application.mk \
+  NDK_OUT="$OUT/injector/obj" \
+  NDK_LIBS_OUT="$OUT/injector/libs" \
+  BLOBS_DIR="$BLOBS" \
+  APP_ABI=arm64-v8a
 ```
 
-Other Make targets: `make module`, `make injector`, `make clean`. Override the
-ABI or kernel list per-invocation: `make ABI=armeabi-v7a`, `make KERNELS=android12-5.10`.
+Outputs are generated at `out/injector/libs/arm64-v8a/{kinjector,libkinjector-runtime.so}`.
 
-### CLI arguments
+---
 
-`scripts/run.sh` passes its arguments to the on-device `kinjector` binary.
-The binary also prints its current argument reference with `--help`. Paths
-given to `--so` refer to files on the Android device, not the host computer.
+## Usage
+
+Push both binaries to `/data/local/tmp/` on the device:
+
+```sh
+adb push out/injector/libs/arm64-v8a/kinjector /data/local/tmp/
+adb push out/injector/libs/arm64-v8a/libkinjector-runtime.so /data/local/tmp/
+adb shell chmod +x /data/local/tmp/kinjector
+```
+
+Inject a `.so` into a running process as root:
+
+```sh
+adb shell "su -c '/data/local/tmp/kinjector --pid <PID> --so /data/local/tmp/payload.so --hide-from-memory'"
+```
+
+### CLI Options
 
 | Argument | Description |
 |----------|-------------|
-| `-p PID`, `--pid PID` | Required target process ID. |
-| `-s PATH`, `--so PATH` | Required path to a `.so` on the device. |
-| `-v`, `--verbose` | More logging; repeat for debug output (`-vv`). |
-| `-h`, `--help` | Print the CLI reference and exit. |
-| `--hide-from-memory` | Change how the payload's memory is exposed to other processes. |
-| `--hide-from-maps` | Deprecated alias for `--hide-from-memory`. |
-| `--register-to-solist` | Register the payload in bionic's solist before its initializers run. |
+| `-p PID`, `--pid PID` | Required target process ID |
+| `-s PATH`, `--so PATH` | Required path to the `.so` on the device |
+| `-v`, `--verbose` | Verbose logging (`-vv` for debug) |
+| `--hide-from-memory` | Masks payload VMA to `---p` (nameless), blocks non-root `/proc/<pid>/{mem,smaps,pagemap}`, `process_vm_readv/writev`, `mincore`, and wipes `.dynstr` + build-id post-init |
+| `--register-to-solist` | Splices payload into bionic's `solist` before `.init_array` runs |
 
-## Module auto-load (multi-kernel)
+---
 
-The build matrix produces one `kinjector.ko` per supported GKI kernel target;
-every successful build is `.incbin`'d into the same `kinjector`
-binary. On each invocation the injector checks for `/dev/kinjector`, and on
-absence it:
+## Tested Results & Known Limitations (4.19.264)
 
-1. Reads `uname -r` (e.g. `5.10.236-android12-9-…`).
-2. Parses out the kernel `major.minor` (`5.10`) and the Android compat
-   tag (`android12`).
-3. Picks the matching embedded blob: exact `(android, kernel)` first;
-   same-kernel any-android fallback; otherwise refuses with a list of
-   the kernels this binary was built with.
-4. Writes that blob to a memfd and calls `finit_module()`: no
-   `.ko` ever lands on disk in the target.
+- **Verified working:**
+  - Lightweight custom NDK `.so` payloads (e.g. constructor hooks, native instrumentation, or [`aimardcr/ArtHook`](https://github.com/aimardcr/ArtHook) Java/ART hooking payloads) with `--hide-from-memory`: `.init_array` executes inside the target process, the process remains stable, and payload VMAs appear nameless with `---p` permissions in `/proc/<pid>/maps`.
+- **Known limitations:**
+  - Large multi-segment payloads such as Frida Gadget (`25–38 MB`) can trigger `strip(.dynstr): mem_protect RW failed (-ERANGE)` when `--hide-from-memory` spans split VMA boundaries, or `SIGSEGV` if `task_work` interrupts a busy UI rendering thread.
+  - `hide_net` filters `/proc/net/{tcp,tcp6,udp,udp6}` reads by non-root processes, but does **not** block direct `connect()` probes to an open listening port.
+  - For stealth Java/ART hooking on 4.19, pairing `kinjector` with a small native hooking library such as [`aimardcr/ArtHook`](https://github.com/aimardcr/ArtHook) is recommended.
 
-### Configured kernel targets
-
-Default `KERNELS` list (override to build a subset):
-
-| `KERNEL`            | Kernel | Android GKI |
-|---------------------|--------|-------------|
-| `android16-6.12`    | 6.12   | 16          |
-| `android15-6.6`     | 6.6    | 15          |
-| `android14-6.1`     | 6.1    | 14          |
-| `android14-5.15`    | 5.15   | 14          |
-| `android13-5.15`    | 5.15   | 13          |
-| `android13-5.10`    | 5.10   | 13          |
-| `android12-5.10`    | 5.10   | 12          |
-
-```sh
-make KERNELS="android14-6.1 android15-6.6"   # build a subset
-```
-
-A docker build failure for any single kernel prints a warning and is
-excluded from embedding; the remaining kernels still build and the
-injector still ships with whatever succeeded.
-
-### Discovering a device's target
-
-```sh
-adb shell uname -r
-# 5.10.236-android12-9-… -> android12-5.10 (or fall back to android13-5.10)
-```
-
-## Build artifacts
-
-All outputs land under `out/`:
-
-```
-out/
-├── module/
-│   ├── android12-5.10/kinjector.ko           (embedded into the injector)
-│   ├── android13-5.10/kinjector.ko
-│   ├── android14-6.1/kinjector.ko
-│   └── …                                  (one dir per KERNEL target)
-└── injector/
-    ├── blobs/                             (generated .S + table.c for embedding)
-    └── libs/arm64-v8a/
-        ├── kinjector
-        └── libkinjector-runtime.so
-```
-
-`out/` is gitignored. Source trees stay clean.
-
-## Multi-ABI
-
-Default ABI is `arm64-v8a`. Override per invocation:
-
-```sh
-make injector ABI=armeabi-v7a
-```
+---
 
 ## Credits
 
-- [**ddk**](https://github.com/Ylarod/ddk): Android kernel-module build
-  toolchain; `ghcr.io/ylarod/ddk-min` builds `kinjector.ko` against each GKI branch.
-- [**CSOLoader**](https://github.com/ThePedroo/CSOLoader): vendored in-process
-  ELF loader (`injector/loader/`) that parses segments, resolves symbols, and
-  applies relocations.
+- [**aimardcr/akane-injector**](https://github.com/aimardcr/akane-injector): Original KInjector implementation for GKI 2.0
+- [**CSOLoader**](https://github.com/ThePedroo/CSOLoader): Vendored in-process ELF loader (`injector/loader/`)
